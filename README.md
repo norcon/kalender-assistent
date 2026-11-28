@@ -144,6 +144,56 @@ wöchentlich mit Wochentagen, monatlich am gleichen Tag, jährlich; mit Ende und
 Ausnahmen); einzeln verschobene Serientermine erscheinen zur ursprünglichen
 Zeit.
 
+### Schon vorhandene Termine erkennen
+
+Jeder neue Fund aus einer Mail wird beim Eintreffen mit dem verglichen, was es
+schon gibt: den iCloud-Terminen aus der Kalendersicherung (alle gesicherten
+Kalender, ±14 Tage), offenen und übertragenen Vorschlägen sowie dem, was du
+früher übertragen oder entfernt hast (Fingerabdruck aus Datum, Uhrzeit, Titel
+und Absender, damit Erinnerungsmails sofort erkannt werden). Der Vergleich
+läuft ohne KI nach festen Regeln; Ziffern im Titel zählen mit („4a“ ≠ „4b“).
+
+- **Genau derselbe Termin** (Titel, Start, Ende und Ort passen, genau ein
+  Treffer, keine Serie, KI-Sicherheit nicht „unsicher“): Der Fund landet
+  unter „Ausgeblendet“ (Probelauf, Standard) oder – mit der Einstellung
+  „Automatisch archivieren“ – gleich mit Info im Archiv („Schon vorhanden“),
+  ohne Benachrichtigung.
+- **Ergänzt** (z. B. Ort fehlt in iCloud), **weicht ab** (Uhrzeit, Ende, Ort,
+  Datum – auch „verschoben?“ bei gleichem Titel an einem anderen Tag) oder
+  **ähnlich**: Der Vorschlag bleibt in der Liste, die Karte zeigt, was anders
+  ist; du entscheidest.
+- **Vorhandenen Termin aktualisieren:** Bei „Ergänzt“ und „Weicht ab“ (nur für
+  normale iCloud-Termine) übernimmt ein Knopf die neu erkannten Angaben in den
+  vorhandenen Termin: Titel, Zeit/Datum/Ende, Ort; Hinweise aus der Mail werden
+  an die Beschreibung angehängt. Die Rückfrage listet jede Änderung. Die App
+  holt den Termin frisch aus iCloud, prüft, dass er noch so dasteht wie beim
+  Abgleich, ändert **nur diese Felder** (Erinnerungen, Kennung und alles
+  Übrige bleiben) und schreibt ihn nur zurück, wenn er sich dazwischen nicht
+  geändert hat (ETag, `If-Match`). Serien sowie Termine mit Organisator oder
+  Teilnehmern werden nie geändert (iCloud würde Einladungen verschicken). Danach
+  wandert der Vorschlag ins Archiv („Termin aktualisiert“); der alte Stand
+  bleibt in der Kalendersicherung abrufbar.
+- **KI als Zweitprüfung** (Einstellung „KI als Zweitprüfung“): Sagen die Regeln
+  „genau derselbe Termin“, muss die KI es bestätigen, sonst wird nicht
+  automatisch archiviert (der Fund bleibt sichtbar). Bei unklaren Treffern und
+  bei einem Termin zur selben Uhrzeit mit ganz anderem Titel („Arzttermin Ben“
+  ↔ „Kinderarzt Ben“) beschreibt sie die Unterschiede. Gesendet werden nur
+  Titel, Zeiten und Ort der beiden Termine (höchstens 6 Anfragen je Mail,
+  30 s Zeitlimit); fällt die KI aus oder zweifelt, wird nichts automatisch
+  archiviert. Ihr Urteil steht im Protokoll („KI-Zweitprüfung beim Abgleich: …“)
+  und im gespeicherten Treffer – so lässt sich im Probelauf vergleichen, ob sie
+  bei dir besser liegt als die Regeln allein.
+
+Einstellungen unter **Einstellungen → Vorschläge** („Schon Vorhandenes
+erkennen“: Probelauf, Automatisch archivieren, Aus; „KI als Zweitprüfung“). Die Einstellung gilt nur für neue Funde; bereits offene Vorschläge
+werden nicht neu geprüft, und bei einer erneuten Auswertung einer Mail wird nie
+automatisch archiviert. Ist die Kalendersicherung älter als 24 Stunden oder
+noch nie gelaufen, fällt die Automatik auf den Probelauf zurück; ist sie älter
+als 10 Minuten, stößt die App sie im Hintergrund an (nur Lesen von iCloud).
+Nicht verglichen werden die Beschreibung der Termine und Serientermine (sie
+werden nur angezeigt). Auto-Übernahme per Absender-Regel überträgt keine Funde
+mit Treffer.
+
 ### Wiederkehrende Termine
 
 Beschreibt eine Mail ausdrücklich eine Serie („jeden Dienstag und Donnerstag
@@ -257,7 +307,7 @@ dort „Zum Startbildschirm hinzufügen“ als Lesezeichen.
 
 Das **Archiv** lässt sich nach Titel, Ort, Hinweisen, Betreff und Zitat
 durchsuchen und nach Kalender sowie Status filtern (übertragen, entfernt,
-automatisch archiviert, abgesagt); die zuletzt archivierten stehen oben, 25 je
+automatisch archiviert, schon vorhanden, aktualisiert, abgesagt); die zuletzt archivierten stehen oben, 25 je
 Seite. Das **?** oben rechts öffnet die Hilfeseite „So funktioniert’s“; kleine
 ⓘ-Symbole erklären einzelne Stellen direkt.
 

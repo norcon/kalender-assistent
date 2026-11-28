@@ -34,7 +34,7 @@ services:
       retries: 3
       start_period: 30s
 
-  # Optional: Update auf Knopfdruck (Einstellungen → Sicherungen → Version).
+  # Optional: Update auf Knopfdruck (Einstellungen → Version und Updates).
   # Einschalten mit:  docker compose --profile updater up -d
   # Hat Zugriff auf Docker – siehe SECURITY.md.
   updater:

@@ -875,6 +875,42 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+// „Alle als vorhanden archivieren“ (Probelauf der Erkennung schon vorhandener Termine)
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("#archive-existing");
+  if (!button) return;
+  if (!window.confirm(button.dataset.confirm)) return;
+  button.disabled = true;
+  try {
+    const ids = button.dataset.ids.split(",").map(Number).filter(Boolean);
+    const result = await api("/api/suggestions/archive-existing", postJson({ ids }));
+    await refreshSuggestions();
+    toast(t("{count} als schon vorhanden archiviert.", { count: result.count }));
+  } catch (error) {
+    button.disabled = false;
+    toast(error.message, { error: true });
+  }
+});
+
+// Vorhandenen iCloud-Termin mit den neu erkannten Angaben aktualisieren
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest(".update-existing-button");
+  if (!button) return;
+  if (!window.confirm(button.dataset.confirm)) return;
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = t("Wird aktualisiert …");
+  try {
+    await api(`/api/suggestions/${button.dataset.suggestionId}/update-existing`, { method: "POST" });
+    await refreshSuggestions();
+    toast(t("Termin in iCloud aktualisiert."));
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = label;
+    toast(error.message, { error: true });
+  }
+});
+
 // ---------- Erinnerung pro Termin ----------
 
 document.addEventListener("change", async (event) => {

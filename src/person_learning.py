@@ -42,6 +42,49 @@ def _title_tokens(title: str) -> set[str]:
     }
 
 
+_STRICT_WORD_PATTERN = re.compile(r"[^\W_]+", re.UNICODE)
+_TITLE_PREFIX = re.compile(
+    r"^\s*(?:(?:re|aw|fwd|wg|fw)\s*:|erinnerung\s*:|einladung\s*:|reminder\s*:|invitation\s*:)\s*",
+    re.IGNORECASE,
+)
+
+
+def strict_title_tokens(title: str) -> set[str]:
+    """Wie _title_tokens, aber Ziffern und kurze Kürzel zählen mit („4a“ ≠ „4b“).
+
+    Für „genau derselbe Termin“-Entscheidungen; title_similarity bleibt für
+    die bisherigen, großzügigeren Vergleiche unverändert.
+    """
+    text = str(title or "")
+    while True:
+        stripped = _TITLE_PREFIX.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
+    return {
+        token
+        for token in _STRICT_WORD_PATTERN.findall(ascii_text)
+        if token not in _STOP_WORDS and (len(token) > 2 or any(char.isdigit() for char in token))
+    }
+
+
+def strict_title_similarity(left: str, right: str) -> float:
+    left_tokens = strict_title_tokens(left)
+    right_tokens = strict_title_tokens(right)
+    if not left_tokens or not right_tokens:
+        return 0
+    if left_tokens == right_tokens:
+        return 1
+    return len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+
+
+def normalized_title(title: str) -> str:
+    """Titel für Fingerabdrücke: ohne Präfixe wie „Erinnerung:“, Wörter sortiert."""
+    return " ".join(sorted(strict_title_tokens(title)))
+
+
 def title_similarity(left: str, right: str) -> float:
     left_tokens = _title_tokens(left)
     right_tokens = _title_tokens(right)

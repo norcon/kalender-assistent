@@ -46,6 +46,8 @@ def collect_keys() -> set[str]:
     from src import app, db, formatting, settings_store
     keys.update(formatting.HISTORY_LABELS.values())
     keys.update(app.ARCHIVE_STATUS.values())
+    keys.update(app._EXISTING_LABELS.values())
+    keys.update(app._UPDATE_REFUSED.values())
     keys.update(app._MESSAGES.values())
     keys.update(label for fields in app.CONNECTION_SECTIONS.values() for _key, label, _kind in fields)
     keys.update(label for _key, label, _kind in app.MAILBOX_FIELDS)

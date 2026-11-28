@@ -47,6 +47,7 @@ from . import (
     mail,
     mail_idle,
     demo,
+    event_update,
     i18n,
     notify,
     setup_wizard,
@@ -664,6 +665,19 @@ async def _run_calendar_backup() -> dict[str, object]:
         return await asyncio.to_thread(_calendar_backup_sync)
 
 
+_last_backup_trigger = 0.0
+
+
+def _trigger_calendar_backup(loop: asyncio.AbstractEventLoop) -> None:
+    """Aus dem Mail-Thread: Kalendersicherung im Hintergrund anstoßen (höchstens alle 5 Minuten),
+    damit der Abgleich neuer Funde mit iCloud einen frischen Stand hat. Nur Lesen von iCloud."""
+    global _last_backup_trigger
+    if not _caldav_configured() or _calendar_backup_lock.locked() or time.monotonic() - _last_backup_trigger < 300:
+        return
+    _last_backup_trigger = time.monotonic()
+    asyncio.run_coroutine_threadsafe(_run_calendar_backup_quietly(), loop)
+
+
 def _calendar_backup_due(now: datetime) -> bool:
     snapshots = calendar_backup.list_snapshots(settings.calendar_store_path, limit=1)
     if not snapshots:
@@ -783,6 +797,8 @@ def _start_workers() -> None:
         "Archivierung": _archive_worker,
     }
     if not (settings.demo_mode or settings.setup_mode):  # Demo/Einrichtung: keine Verbindungen nach außen
+        _loop = asyncio.get_running_loop()
+        mail.set_backup_trigger(lambda: _trigger_calendar_backup(_loop))
         workers.update({
             "Kalendersicherung": _calendar_backup_worker,
             "KI-Prüfung": _ai_check_worker,
@@ -1378,11 +1394,141 @@ def _hide_hints(suggestions: list[dict[str, object]]) -> dict[int, dict[str, obj
     return hints
 
 
+_EXISTING_LABELS = {
+    "identical": "Gleich",
+    "supplemented": "Ergänzt",
+    "changed": "Weicht ab",
+    "unclear": "Ähnlich",
+}
+
+
+def _change_lines(changes: dict[str, Any], before: "event_update.Snapshot") -> list[str]:
+    """Vorschau der Änderungen am vorhandenen Termin (für die Rückfrage vor dem Aktualisieren)."""
+    tz = settings.caldav_timezone
+    lines: list[str] = []
+    if "title" in changes:
+        lines.append(_("Titel: „{new}“ statt „{old}“", new=changes["title"], old=before.summary))
+    if "time" in changes:
+        change = changes["time"]
+        start, old_start = change["start"], before.start
+        if change["all_day"] and not before.all_day:
+            lines.append(_("Wird ganztägig am {date} (bisher {old})", date=formatting.event_time(start.date().isoformat(), tz),
+                           old=old_start.strftime("%H:%M")))
+        elif not change["all_day"] and before.all_day:
+            lines.append(_("Uhrzeit: {new} statt ganztägig", new=start.strftime("%H:%M")))
+        else:
+            if start.date() != old_start.date():
+                lines.append(_("Datum: {new} statt {old}", new=formatting.event_time(start.date().isoformat(), tz),
+                               old=formatting.event_time(old_start.date().isoformat(), tz)))
+            if not change["all_day"]:
+                if start.time() != old_start.time():
+                    lines.append(_("Uhrzeit: {new} statt {old}", new=start.strftime("%H:%M"), old=old_start.strftime("%H:%M")))
+                if before.end is None or change["end"] != before.end:
+                    lines.append(_("Ende: {new} statt {old}", new=change["end"].strftime("%H:%M"),
+                                   old=before.end.strftime("%H:%M") if before.end else "–"))
+    if "location" in changes:
+        if before.location:
+            lines.append(_("Ort: {new} statt {old}", new=changes["location"], old=before.location))
+        else:
+            lines.append(_("Ort ergänzt: {value}", value=changes["location"]))
+    if "notes" in changes:
+        lines.append(_("Hinweise aus der Mail an die Beschreibung anhängen"))
+    return lines
+
+
+def _existing_view(item: dict[str, object]) -> dict[str, object] | None:
+    """Anzeige „Schon vorhanden“ zu einem Vorschlag: Überschrift, Unterschiede, Ergänzungen.
+
+    Gespeichert sind strukturierte Angaben (existing_ref/existing_diff); der Text
+    entsteht hier in der jeweiligen Sprache.
+    """
+    state = item.get("existing_state")
+    ref = item.get("existing_ref")
+    if not state or not isinstance(ref, dict):
+        return None
+    tz = settings.caldav_timezone
+    kind = ref.get("kind")
+    if kind == "icloud":
+        headline = _(
+            "Steht schon in iCloud: „{title}“, Kalender {calendar}, {when}",
+            title=ref.get("summary") or "", calendar=ref.get("calendar") or "",
+            when=formatting.event_range(ref.get("start"), ref.get("end"), tz),
+        )
+        if ref.get("also_in"):
+            headline += " " + _("(auch in {calendars})", calendars=", ".join(ref["also_in"]))
+    elif kind == "suggestion":
+        headline = (
+            _("Gleicher Termin wurde schon übertragen: „{title}“", title=ref.get("summary") or "")
+            if ref.get("exported")
+            else _("Gleicher Termin liegt schon als Vorschlag vor: „{title}“", title=ref.get("summary") or "")
+        )
+    elif kind == "memory":
+        when = formatting.timestamp(ref.get("at"), tz) if ref.get("at") else ""
+        headline = (
+            _("Diesen Termin hast du schon einmal übertragen ({date})", date=when)
+            if ref.get("decision") == "transferred"
+            else _("Diesen Termin hast du schon einmal entfernt ({date})", date=when)
+        )
+    else:
+        return None
+    diff = item.get("existing_diff") or {}
+
+    def line(entry: dict[str, object], addition: bool) -> str:
+        field, new, old, value = entry.get("field"), entry.get("new"), entry.get("old"), entry.get("value")
+        if field == "time":
+            return _("Uhrzeit ergänzt: {value}", value=value) if addition else _("Uhrzeit: {new} statt {old}", new=new, old=old)
+        if field == "end":
+            return _("Ende ergänzt: {value}", value=value) if addition else _("Ende: {new} statt {old}", new=new, old=old)
+        if field == "location":
+            return _("Ort ergänzt: {value}", value=value) if addition else _("Ort: {new} statt {old}", new=new, old=old or "–")
+        if field == "date":
+            return _("Datum: {new} statt {old}", new=formatting.event_time(new, tz), old=formatting.event_time(old, tz))
+        if field == "title":
+            return _("Titel in iCloud: „{old}“", old=old)
+        if field == "series":
+            return _("Teil einer Serie „{value}“ – bitte direkt in iCloud prüfen", value=value)
+        if field == "ambiguous":
+            return _("Mehrere ähnliche Termine in iCloud")
+        if field == "ai_different":
+            return _("Die KI hält es für einen anderen Termin als den in iCloud")
+        return str(value or "")
+
+    update_lines: list[str] = []
+    can_update = False
+    if state in ("supplemented", "changed") and kind == "icloud" and not ref.get("recurring"):
+        try:
+            plan_before = event_update.snapshot_from_ref(ref, tz)
+            changes = event_update.compute_changes(
+                event_update.found_from_suggestion(item), plan_before, tz, settings.default_event_minutes
+            )
+            update_lines = _change_lines(changes, plan_before)
+            can_update = True
+        except (ValueError, event_update.UpdateRefused):
+            can_update = False
+    return {
+        "can_update": can_update,
+        "update_lines": update_lines,
+        "calendar": ref.get("calendar") or "",
+        "summary": ref.get("summary") or "",
+        "state": state,
+        "label": _(_EXISTING_LABELS.get(str(state), "Ähnlich")),
+        "kind": kind,
+        "headline": headline,
+        "differences": [line(entry, False) for entry in diff.get("differences", [])],
+        "additions": [line(entry, True) for entry in diff.get("additions", [])],
+        "ai": diff.get("source") == "ai",
+    }
+
+
 def _suggestion_context() -> dict[str, object]:
     everything = db.list_suggestions(settings.database_path)
     suggestions = [item for item in everything if not item.get("hidden_reason")]
     hidden = [item for item in everything if item.get("hidden_reason")]
     return {
+        "existing_views": {
+            item["id"]: view for item in everything if (view := _existing_view(item)) is not None
+        },
+        "existing_reason": db.EXISTING_REASON,
         "hidden_suggestions": hidden,
         "hide_hints": _hide_hints(suggestions),
         "reminder_options": {
@@ -1954,6 +2100,123 @@ async def dismiss_api(suggestion_id: int):
     }
 
 
+_UPDATE_REFUSED = {
+    "series": "Der Termin in iCloud ist Teil einer Serie. Bitte direkt in iCloud ändern.",
+    "attendees": (
+        "Der Termin in iCloud hat Teilnehmer oder einen Organisator. Die App ändert ihn nicht, "
+        "damit niemand Benachrichtigungen bekommt. Bitte direkt in iCloud ändern."
+    ),
+    "multiple": "Der Termin in iCloud besteht aus mehreren Teilen (z. B. Ausnahmen einer Serie). Bitte direkt in iCloud ändern.",
+    "unreadable": "Der Termin in iCloud ließ sich nicht sicher lesen. Bitte direkt in iCloud ändern.",
+}
+
+
+def _update_existing_sync(item: dict[str, Any], ref: dict[str, Any], href: str) -> tuple[str, dict[str, Any], event_update.Snapshot | None]:
+    """Läuft im Thread: Termin frisch aus iCloud holen, prüfen, ändern, bedingt zurückschreiben."""
+    tz = settings.caldav_timezone
+    calendars = caldav.discover_icloud_calendars(
+        settings.caldav_url, settings.caldav_username, settings.caldav_app_password, settings.caldav_timeout_seconds
+    )
+    matches = [c for c in calendars if c["name"] == ref.get("calendar")]
+    if len(matches) != 1:
+        raise ValueError(_("Der Kalender „{calendar}“ wurde in iCloud nicht eindeutig gefunden.", calendar=ref.get("calendar")))
+    found = event_update.found_from_suggestion(item)
+    seen: dict[str, Any] = {}
+
+    def transform(ics: str) -> str | None:
+        live = event_update.snapshot_from_ics(ics, tz)  # verweigert Serien, Teilnehmer …
+        if not event_update.matches_snapshot(live, ref, tz):
+            raise caldav.EventChanged()
+        changes = event_update.compute_changes(found, live, tz, settings.default_event_minutes)
+        seen["changes"], seen["before"] = changes, live
+        return event_update.apply_to_ics(ics, changes, tz) if changes else None
+
+    filename = href.rstrip("/").rsplit("/", 1)[-1]
+    with caldav.open_client(settings.caldav_username, settings.caldav_app_password, settings.caldav_timeout_seconds) as client:
+        result = caldav.update_event_resource(client, str(matches[0]["calendar_url"]), filename, transform)
+    if "changes" not in seen:  # Demo-Modus: keine echte iCloud-Antwort, Änderungen aus dem Abgleich
+        before = event_update.snapshot_from_ref(ref, tz)
+        seen["changes"], seen["before"] = event_update.compute_changes(found, before, tz, settings.default_event_minutes), before
+    return result, seen["changes"], seen["before"]
+
+
+@app.post("/api/suggestions/{suggestion_id}/update-existing")
+async def update_existing_api(suggestion_id: int):
+    """Auf Knopfdruck: den vorhandenen iCloud-Termin mit den neu erkannten Angaben aktualisieren."""
+    async with _suggestion_lock:
+        item = db.get_suggestion(settings.database_path, suggestion_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=_("Vorschlag nicht gefunden"))
+        ref = item.get("existing_ref") or {}
+        if (
+            item["dismissed"]
+            or item.get("existing_state") not in ("supplemented", "changed")
+            or ref.get("kind") != "icloud"
+            or ref.get("recurring")
+        ):
+            raise HTTPException(status_code=409, detail=_("Dieser Vorschlag lässt sich nicht in einen vorhandenen Termin übernehmen."))
+        if not _caldav_configured():
+            raise HTTPException(status_code=503, detail=_("Die iCloud-Verbindung ist nicht vollständig konfiguriert."))
+        entry = calendar_backup.find_current_event(settings.calendar_store_path, str(ref.get("calendar")), str(ref.get("uid") or ""))
+        if entry is None:
+            raise HTTPException(
+                status_code=409,
+                detail=_("Der Termin steht nicht mehr im Kalenderstand. Bitte die Kalendersicherung abwarten und noch einmal prüfen."),
+            )
+        try:
+            result, changes, before = await asyncio.to_thread(_update_existing_sync, item, ref, entry["href"])
+        except event_update.UpdateRefused as error:
+            raise HTTPException(status_code=409, detail=_(_UPDATE_REFUSED.get(error.code, _UPDATE_REFUSED["unreadable"]))) from error
+        except (caldav.EventChanged, caldav.EventMissing) as error:
+            asyncio.create_task(_run_calendar_backup_quietly())  # Stand nachziehen
+            raise HTTPException(
+                status_code=409,
+                detail=_("Der Termin wurde in iCloud inzwischen geändert oder gelöscht. Der Kalenderstand wird aktualisiert – bitte danach noch einmal prüfen."),
+            ) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except httpx.HTTPStatusError as error:
+            logger.error("Aktualisieren des iCloud-Termins zu Vorschlag %s fehlgeschlagen: HTTP %s.",
+                         _suggestion_label(suggestion_id, item["title"]), error.response.status_code)
+            raise HTTPException(
+                status_code=502,
+                detail=_("iCloud hat die Änderung nicht angenommen. Bitte Verbindung und Schreibrechte prüfen; der Vorschlag bleibt erhalten."),
+            ) from error
+        except httpx.RequestError as error:
+            raise HTTPException(status_code=502, detail=_("iCloud ist nicht erreichbar.")) from error
+        fields = [name for name in ("title", "time", "location", "notes") if name in changes]
+        details = {"calendar": ref.get("calendar"), "summary": before.summary if before else ref.get("summary"), "fields": fields}
+        if result == "unchanged":  # in iCloud ist schon alles so
+            db.archive_existing_direct(settings.database_path, suggestion_id, {"mode": "update_noop", "ref": ref, "diff": item.get("existing_diff")})
+        else:
+            db.archive_updated(settings.database_path, suggestion_id, details)
+            logger.info("iCloud-Termin zu Vorschlag %s aktualisiert (%s).",
+                        _suggestion_label(suggestion_id, item["title"]), ", ".join(fields))
+            asyncio.create_task(_run_calendar_backup_quietly())
+    return {
+        "status": result,
+        "fields": fields,
+        "suggestion_version": db.get_suggestion_version(settings.database_path),
+    }
+
+
+class ArchiveExistingRequest(BaseModel):
+    ids: list[int] = Field(max_length=500)
+
+
+@app.post("/api/suggestions/archive-existing")
+async def archive_existing_api(request: ArchiveExistingRequest):
+    """„Alle als vorhanden archivieren“: nur die übergebenen, im Probelauf ausgeblendeten Funde."""
+    async with _suggestion_lock:
+        count = db.archive_existing(settings.database_path, request.ids, "manual_bulk")
+    logger.info("%d schon vorhandene(r) Fund(e) archiviert (Info im Archiv unter „Schon vorhanden“).", count)
+    return {
+        "status": "archived",
+        "count": count,
+        "suggestion_version": db.get_suggestion_version(settings.database_path),
+    }
+
+
 class DismissReasonRequest(BaseModel):
     reason: str = Field(max_length=20)
 
@@ -2083,7 +2346,8 @@ async def _run_reanalysis(source_key: str) -> None:
             source = mail.message_source(message)
             logger.info("Erneute Auswertung gestartet: „%s“ von %s.", source["subject"], source["sender"])
             events = await asyncio.to_thread(
-                mail.analyze_message, settings, message, source, "Erneute Auswertung"
+                mail.analyze_message, settings, message, source, "Erneute Auswertung",
+                source_key=source_key, reanalysis=True,
             )
         async with _suggestion_lock:
             result = db.add_reanalysis_events(settings.database_path, source_key, events, source)
@@ -2842,6 +3106,8 @@ ARCHIVE_STATUS = {
     "uebertragen": "Übertragen",
     "entfernt": "Entfernt",
     "automatisch": "Automatisch archiviert",
+    "existing": "Schon vorhanden",
+    "aktualisiert": "Termin aktualisiert",
     "abgesagt": "Abgesagt",
 }
 ARCHIVE_PAGE_SIZE = 25
@@ -2852,6 +3118,10 @@ def _archive_status(item: dict[str, object], event: dict[str, str] | None) -> st
         return "abgesagt"
     if item["icloud_exported_at"]:
         return "uebertragen"
+    if event and event["action"] == "existing_updated":
+        return "aktualisiert"
+    if event and event["action"] == "existing_archived":
+        return "existing"
     if event and event["action"] == "auto_archived":
         return "automatisch"
     return "entfernt"
@@ -2874,6 +3144,7 @@ async def archive(
         item["archive_status"] = _archive_status(item, event)
         item["archived_at"] = (event or {}).get("at") or item["created_at"]
         item["archive_calendar"] = item["icloud_calendar"] or item["person"] or ""
+        item["existing_view"] = _existing_view(item) if item["archive_status"] in ("existing", "aktualisiert") else None
         archived.append(item)
 
     counts = {key: 0 for key in ARCHIVE_STATUS}
@@ -2894,10 +3165,25 @@ async def archive(
         matching.append(item)
     matching.sort(key=lambda item: (str(item["archived_at"]), int(item["id"])), reverse=True)
 
+
     pages = max(1, -(-len(matching) // ARCHIVE_PAGE_SIZE))
     page = min(seite, pages)
     shown = matching[(page - 1) * ARCHIVE_PAGE_SIZE : page * ARCHIVE_PAGE_SIZE]
     filters = {"q": q, "kalender": kalender, "status": status}
+    field_names = {"title": _("Titel"), "time": _("Zeit"), "location": _("Ort"), "notes": _("Hinweise")}
+    for item in shown:
+        item["update_note"] = None
+        if item["archive_status"] == "aktualisiert":
+            entry = next(
+                (e for e in db.list_suggestion_history(settings.database_path, item["id"]) if e["action"] == "existing_updated"), None
+            )
+            if entry:
+                details = entry["details"]
+                item["update_note"] = _(
+                    "Vorhandenen Termin „{title}“ im iCloud-Kalender „{calendar}“ aktualisiert: {fields}",
+                    title=details.get("summary") or item["title"], calendar=details.get("calendar") or "",
+                    fields=", ".join(field_names.get(name, name) for name in details.get("fields", [])),
+                )
 
     def page_url(number: int) -> str:
         params = {key: value for key, value in filters.items() if value}

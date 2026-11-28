@@ -990,7 +990,7 @@ class DemoModeTests(unittest.TestCase):
         path = os.path.join(directory.name, "demo.sqlite3")
         store = os.path.join(directory.name, "calendar-history.sqlite3")
         db.initialize(path)
-        originals = {name: getattr(caldav, name) for name in ("discover_icloud_calendars", "create_icloud_event", "resend_icloud_event", "delete_icloud_event", "restore_event_resource", "open_client", "list_event_etags", "fetch_events")}
+        originals = {name: getattr(caldav, name) for name in ("discover_icloud_calendars", "create_icloud_event", "resend_icloud_event", "delete_icloud_event", "restore_event_resource", "update_event_resource", "open_client", "list_event_etags", "fetch_events")}
         try:
             demo.install_fakes()
             self.assertEqual(caldav.create_icloud_event("x"), "created")
@@ -2049,6 +2049,237 @@ class StartPageInteractionTests(unittest.TestCase):
                 self.assertIn('<details class="card-more">', card)
                 activity = client.get("/api/activity?include_logs=false").json()
                 self.assertEqual(activity["logs"], [])
+
+
+class ExistingEventsUiTests(unittest.TestCase):
+    """Schon vorhandene Termine: Karte, Ausgeblendet-Bereich, Archiv, Schnittstelle, Einstellung."""
+
+    PREFIX = "Vorhanden-Test"
+
+    def tearDown(self):
+        path = app_module.settings.database_path
+        with db.connect(path) as connection:
+            ids = [row["id"] for row in connection.execute("SELECT id FROM suggestions WHERE title LIKE ?", (self.PREFIX + "%",))]
+            for suggestion_id in ids:
+                connection.execute("DELETE FROM suggestion_history WHERE suggestion_id = ?", (suggestion_id,))
+                connection.execute("DELETE FROM decision_fingerprints WHERE suggestion_id = ?", (suggestion_id,))
+                connection.execute("DELETE FROM suggestions WHERE id = ?", (suggestion_id,))
+        db.reset_app_settings(path)
+        app_module._reload_settings()
+
+    LIVE_ICS = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u\r\nSUMMARY:Elternabend 4b\r\n"
+        "DTSTART;TZID=Europe/Berlin:20990401T193000\r\nDTEND;TZID=Europe/Berlin:20990401T210000\r\n"
+        "SEQUENCE:1\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\nTRIGGER:-PT1H\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+    def _update(self, client, suggestion_id, live=None, put=None, find=True, **patches):
+        """Ruft „Vorhandenen Termin aktualisieren“ mit gespielter iCloud auf; put sammelt den geschriebenen Text."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def no_client(*_a, **_k):
+            yield None
+
+        def fake_update(_client, _url, _filename, transform):
+            updated = transform(live if live is not None else self.LIVE_ICS)
+            if updated is None:
+                return "unchanged"
+            if put is not None:
+                put.append(updated)
+            return "updated"
+
+        configured = replace(app_module.settings, caldav_username="t@example.org", caldav_app_password="pw")
+        entry = {"calendar": "Sam", "href": "/sam/u.ics", "etag": '"e"'} if find else None
+        with patch.object(app_module, "settings", configured), \
+                patch.object(app_module.caldav, "discover_icloud_calendars", return_value=[{"name": "Sam", "calendar_url": "https://p1.example/sam/", "write_access": True}]), \
+                patch.object(app_module.caldav, "open_client", no_client), \
+                patch.object(app_module.caldav, "update_event_resource", patches.get("update", fake_update)), \
+                patch.object(app_module.calendar_backup, "find_current_event", return_value=entry), \
+                patch.object(app_module, "_run_calendar_backup_quietly", new=AsyncMock()):
+            return client.post(f"/api/suggestions/{suggestion_id}/update-existing")
+
+    def _finding(self, title, state, *, hidden=False, diff=None, ref=None, extra=None):
+        ref = ref or {"kind": "icloud", "calendar": "Sam", "uid": "u", "summary": "Elternabend 4b",
+                      "start": "2099-04-01T19:30", "end": "2099-04-01T21:00", "all_day": False, "location": "", "recurring": False, "also_in": []}
+        event = {"title": title, "start": "2099-04-01T19:30", "end": None, "confidence": 0.9, "person": "Sam", **(extra or {}),
+                 "existing_state": state, "existing_ref": ref,
+                 "existing_diff": diff or {"differences": [], "additions": [], "source": "rule"}}
+        if hidden:
+            event["hidden_reason"] = db.EXISTING_REASON
+        db.save_processed_message(
+            app_module.settings.database_path, "existing-ui", "1", time.time_ns() % 10**9, f"existing-ui-{time.time_ns()}",
+            [event], {"subject": "Info", "sender": "schule@example.org", "received_at": "2026-11-03T18:00:00+01:00"},
+        )
+        return next(i for i in db.list_suggestions(app_module.settings.database_path, include_dismissed=True) if i["title"] == title)
+
+    def test_card_shows_difference_and_hidden_list_offers_bulk_archive(self):
+        changed = self._finding(f"{self.PREFIX} Abweichung", "changed", diff={
+            "differences": [{"field": "time", "new": "19:00", "old": "19:30"}, {"field": "location", "new": "Aula", "old": ""}],
+            "additions": [{"field": "end", "value": "21:00"}], "source": "ai"})
+        hidden = self._finding(f"{self.PREFIX} Gleich", "identical", hidden=True)
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                page = client.get("/").text
+                card = page[page.index(f'id="suggestion-{changed["id"]}"'):]
+                card = card[: card.index("</article>")]
+                self.assertIn("Weicht ab", card)
+                self.assertIn("Steht schon in iCloud: „Elternabend 4b“, Kalender Sam", card)
+                self.assertIn("Uhrzeit: 19:00 statt 19:30", card)
+                self.assertIn("Ort: Aula statt –", card)
+                self.assertIn("Ende ergänzt: 21:00", card)
+                self.assertIn("Von der KI eingeschätzt.", card)
+                self.assertIn("Trotzdem als zusätzlichen Termin anlegen:", card)
+                self.assertNotIn(f'id="suggestion-{hidden["id"]}"', page)  # im Probelauf unter „Ausgeblendet“
+                section = page[page.index('id="hidden-suggestions"'):]
+                self.assertIn("Steht schon in iCloud: „Elternabend 4b“", section)
+                self.assertRegex(section, rf'id="archive-existing" data-ids="[^"]*\b{hidden["id"]}\b')
+                self.assertIn("Newsletter, ausgeblendete Absender und schon Vorhandenes", section)
+
+    def test_update_button_is_offered_only_where_it_is_safe(self):
+        good = self._finding(f"{self.PREFIX} Knopf", "supplemented", extra={"location": "Raum 12", "notes": "Impfpass mitbringen"})
+        series = self._finding(f"{self.PREFIX} Serie", "supplemented", ref={"kind": "icloud", "calendar": "Sam", "uid": "s", "summary": "Yoga",
+                               "start": "2099-04-01T19:30", "end": None, "all_day": False, "location": "", "recurring": True, "also_in": []})
+        unclear = self._finding(f"{self.PREFIX} Unklar", "unclear")
+        earlier = self._finding(f"{self.PREFIX} Vorschlag", "changed", ref={"kind": "suggestion", "id": 1, "summary": "X", "start": "2099-04-01T19:30", "exported": True})
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                page = client.get("/").text
+
+                def card(item):
+                    text = page[page.index(f'id="suggestion-{item["id"]}"'):]
+                    return text[: text.index("</article>")]
+
+                self.assertIn("Vorhandenen Termin aktualisieren", card(good))
+                self.assertIn("• Titel: „Vorhanden-Test Knopf“ statt „Elternabend 4b“", card(good))
+                self.assertIn("• Ort ergänzt: Raum 12", card(good))
+                self.assertIn("• Hinweise aus der Mail an die Beschreibung anhängen", card(good))
+                self.assertIn("Der alte Stand bleibt in der Kalendersicherung abrufbar", card(good))
+                for item in (series, unclear, earlier):
+                    self.assertNotIn("Vorhandenen Termin aktualisieren", card(item))
+
+    def test_update_writes_the_changes_archives_and_remembers(self):
+        item = self._finding(f"{self.PREFIX} Schreiben", "changed", extra={"location": "Raum 12", "end": "2099-04-01T20:30", "notes": "Impfpass mitbringen"})
+        written = []
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                with self.assertLogs("src.app", "INFO"):
+                    response = self._update(client, item["id"], put=written)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["fields"], ["title", "time", "location", "notes"])
+                text = written[0]
+                self.assertIn("SUMMARY:Vorhanden-Test Schreiben", text)
+                self.assertIn("LOCATION:Raum 12", text)
+                self.assertIn("DTEND;TZID=Europe/Berlin:20990401T203000", text)
+                self.assertIn("DESCRIPTION:Impfpass mitbringen", text)
+                self.assertIn("TRIGGER:-PT1H", text)  # Alarm bleibt
+                self.assertIn("SEQUENCE:2", text)
+                path = app_module.settings.database_path
+                self.assertEqual(db.get_suggestion(path, item["id"])["dismissed"], 1)
+                self.assertEqual(db.archive_events(path)[item["id"]]["action"], "existing_updated")
+                self.assertEqual(db.find_decision(path, "2099-04-01T19:30", item["title"], "schule@example.org")["decision"], "transferred")
+                archive = client.get("/archiv?status=aktualisiert").text
+                self.assertIn("Termin aktualisiert", archive)
+                self.assertIn("Vorhandenen Termin „Elternabend 4b“ im iCloud-Kalender „Sam“ aktualisiert: Titel, Zeit, Ort, Hinweise", archive)
+                self.assertEqual(self._update(client, item["id"]).status_code, 409)  # nur einmal
+
+    def test_update_refusals_and_conflicts_change_nothing(self):
+        path = app_module.settings.database_path
+        item = self._finding(f"{self.PREFIX} Konflikt", "changed", extra={"location": "Raum 12"})
+        other = self._finding(f"{self.PREFIX} Fremd", "changed", ref={"kind": "suggestion", "id": 1, "summary": "X", "start": "2099-04-01T19:30"})
+        attendees = self.LIVE_ICS.replace("SEQUENCE:1", "SEQUENCE:1\r\nATTENDEE:mailto:a@b.de")
+        moved = self.LIVE_ICS.replace("T193000", "T180000")
+
+        def moved_on(*_args):
+            raise app_module.caldav.EventChanged()
+
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                self.assertEqual(client.post("/api/suggestions/999999/update-existing").status_code, 404)
+                self.assertEqual(self._update(client, other["id"]).status_code, 409)  # früherer Vorschlag: kein Knopf
+                self.assertEqual(self._update(client, item["id"], find=False).status_code, 409)  # nicht im Kalenderstand
+                refused = self._update(client, item["id"], live=attendees)
+                self.assertEqual(refused.status_code, 409)
+                self.assertIn("Teilnehmer oder einen Organisator", refused.json()["detail"])
+                self.assertEqual(self._update(client, item["id"], live=self.LIVE_ICS.replace("DTSTART", "RRULE:FREQ=DAILY\r\nDTSTART")).status_code, 409)
+                stale = self._update(client, item["id"], live=moved)  # steht anders da als beim Abgleich
+                self.assertEqual(stale.status_code, 409)
+                self.assertIn("inzwischen geändert", stale.json()["detail"])
+                self.assertEqual(self._update(client, item["id"], update=moved_on).status_code, 409)  # 412 von iCloud
+                with self.assertLogs("src.app", "ERROR"):
+                    def refused_by_icloud(*_args):
+                        import httpx
+                        raise httpx.HTTPStatusError("x", request=httpx.Request("PUT", "https://x"), response=httpx.Response(403))
+                    self.assertEqual(self._update(client, item["id"], update=refused_by_icloud).status_code, 502)
+                self.assertEqual(db.get_suggestion(path, item["id"])["dismissed"], 0)  # in allen Fällen unverändert
+
+    def test_update_when_icloud_already_has_everything_just_archives(self):
+        title = f"{self.PREFIX} Schon da"
+        ref = {"kind": "icloud", "calendar": "Sam", "uid": "u", "summary": title, "start": "2099-04-01T19:30",
+               "end": "2099-04-01T21:00", "all_day": False, "location": "", "recurring": False, "also_in": []}
+        item = self._finding(title, "supplemented", ref=ref)
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                response = self._update(client, item["id"], live=self.LIVE_ICS.replace("Elternabend 4b", title))
+                self.assertEqual((response.status_code, response.json()["status"]), (200, "unchanged"))
+                self.assertEqual(db.archive_events(app_module.settings.database_path)[item["id"]]["action"], "existing_archived")
+
+    def test_bulk_archive_endpoint_and_archive_page(self):
+        hidden = self._finding(f"{self.PREFIX} Archiv", "identical", hidden=True)
+        normal = self._finding(f"{self.PREFIX} Normal", "supplemented")
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                with self.assertLogs("src.app", "INFO"):
+                    response = client.post("/api/suggestions/archive-existing", json={"ids": [hidden["id"], normal["id"], 999999]})
+                self.assertEqual((response.status_code, response.json()["count"]), (200, 1))
+                self.assertEqual(db.get_suggestion(app_module.settings.database_path, normal["id"])["dismissed"], 0)
+                self.assertEqual(client.post("/api/suggestions/archive-existing", json={"ids": "x"}).status_code, 422)
+                archive = client.get("/archiv?q=Vorhanden-Test+Archiv").text
+                self.assertIn("status-existing", archive)
+                self.assertIn("Schon vorhanden", archive)
+                self.assertIn("Steht schon in iCloud: „Elternabend 4b“", archive)
+                self.assertIn("Archiviert (steht schon als Termin vorhanden)", archive)
+                self.assertIn("Schon vorhanden", client.get("/archiv?status=existing").text)
+
+    def test_removing_a_hidden_finding_counts_as_existing_not_removed(self):
+        hidden = self._finding(f"{self.PREFIX} Entfernen", "identical", hidden=True)
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                self.assertEqual(client.post(f"/api/suggestions/{hidden['id']}/dismiss").status_code, 200)
+                self.assertEqual(db.archive_events(app_module.settings.database_path)[hidden["id"]]["action"], "existing_archived")
+                self.assertIsNone(db.find_decision(app_module.settings.database_path, "2099-04-01T19:30", hidden["title"], "schule@example.org"))
+
+    def test_archive_status_order(self):
+        base = {"cancelled_at": None, "icloud_exported_at": None}
+        self.assertEqual(app_module._archive_status(base, {"action": "existing_updated", "at": "x"}), "aktualisiert")
+        self.assertEqual(app_module._archive_status(base, {"action": "existing_archived", "at": "x"}), "existing")
+        self.assertEqual(app_module._archive_status(base, {"action": "auto_archived", "at": "x"}), "automatisch")
+        self.assertEqual(app_module._archive_status({**base, "icloud_exported_at": "x"}, {"action": "existing_archived", "at": "x"}), "uebertragen")
+        self.assertEqual(app_module._archive_status({**base, "cancelled_at": "x"}, None), "abgesagt")
+        self.assertEqual(app_module._archive_status(base, None), "entfernt")
+
+    def test_existing_view_texts(self):
+        view = app_module._existing_view({"existing_state": "unclear", "existing_ref": {"kind": "memory", "decision": "dismissed", "at": "2026-11-02T10:00:00+00:00"}})
+        self.assertIn("schon einmal entfernt", view["headline"])
+        view = app_module._existing_view({"existing_state": "identical", "existing_ref": {"kind": "suggestion", "summary": "X", "exported": True}})
+        self.assertIn("schon übertragen", view["headline"])
+        series = app_module._existing_view({"existing_state": "unclear", "existing_ref": {"kind": "icloud", "summary": "Yoga", "calendar": "Sam", "start": "2099-04-01T18:00"},
+                                            "existing_diff": {"differences": [{"field": "series", "value": "Yoga"}], "additions": []}})
+        self.assertIn("Teil einer Serie „Yoga“", series["differences"][0])
+        self.assertIsNone(app_module._existing_view({"existing_state": None}))
+
+    def test_setting_is_offered_validated_and_stored(self):
+        with patch.object(app_module.mail, "poll_mailbox"):
+            with TestClient(app_module.app) as client:
+                page = client.get("/einstellungen").text
+                self.assertIn('name="existing_check_mode"', page)
+                self.assertIn("Probelauf", page)
+                self.assertEqual(app_module.settings.existing_check_mode, "trial")  # Standard
+                form = {"Content-Type": "application/x-www-form-urlencoded"}
+                self.assertEqual(client.post("/einstellungen", content="existing_check_mode=auto&existing_check_ai=0", headers=form, follow_redirects=False).status_code, 303)
+                self.assertEqual((app_module.settings.existing_check_mode, app_module.settings.existing_check_ai), ("auto", False))
+                self.assertEqual(client.post("/einstellungen", content="existing_check_mode=bunt", headers=form).status_code, 422)
+                self.assertEqual(app_module.settings.existing_check_mode, "auto")
 
 
 class ArchiveAndHelpTests(unittest.TestCase):

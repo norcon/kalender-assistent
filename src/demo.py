@@ -39,6 +39,12 @@ _DE = {
     "cancel": ("Fußballtraining", "Training fällt aus"),
     "cloud": ("Yoga", "Elternabend 4b"),
     "cloud_changes": ("Klavierstunde", "Kinderarzt Ben"),
+    "existing_mails": (
+        ("Erinnerung: Yoga morgen um 19 Uhr", "Yogastudio <hallo@yoga.example>"),
+        ("Info zum Elternabend", "Frau Lehrerin <klasse4b@grundschule.example>"),
+        ("Erinnerung: Elternabend 4b", "Grundschule Am Park <info@grundschule.example>"),
+        ("Terminänderung Kinderarzt", "Praxis Dr. Muster <praxis@kinderarzt.example>"),
+    ),
 }
 _EN = {
     "family": "Family",
@@ -65,6 +71,12 @@ _EN = {
     "cancel": ("Football training", "Training cancelled"),
     "cloud": ("Yoga", "Parents’ evening 4b"),
     "cloud_changes": ("Piano lesson", "Paediatrician Ben"),
+    "existing_mails": (
+        ("Reminder: yoga tomorrow at 7 pm", "Yoga studio <hello@yoga.example>"),
+        ("Information about the parents’ evening", "Ms Teacher <class4b@primary-school.example>"),
+        ("Reminder: parents’ evening 4b", "Primary school <info@primary-school.example>"),
+        ("Appointment change paediatrician", "Dr Example’s practice <practice@paediatrician.example>"),
+    ),
 }
 _COLORS = ("#ff2968", "#ffcc00", "#1badf8", "#63da38", "#cc73e1")
 
@@ -106,6 +118,7 @@ def install_fakes(language: str = "de") -> None:
     caldav.resend_icloud_event = created
     caldav.delete_icloud_event = deleted
     caldav.restore_event_resource = created
+    caldav.update_event_resource = lambda *_a, **_k: "updated"
     caldav.open_client = no_client
     caldav.list_event_etags = lambda *_a, **_k: {}
     caldav.fetch_events = lambda *_a, **_k: {}
@@ -229,6 +242,30 @@ def seed(database_path: str, calendar_store_path: str, language: str = "de") -> 
             lambda _url, hrefs, s=state: {href: s[href] for href in hrefs},
             now=snapshot_time - timedelta(days=days_ago),
         )
+    # Schon vorhandene Termine: dieselben Funde laufen durch den echten Abgleich
+    # (Yoga → automatisch im Archiv, Elternabend ergänzt, Kinderarzt abweichend,
+    # ein weiterer identischer Fund unter „Ausgeblendet“).
+    from types import SimpleNamespace
+    from . import existing_events
+    probe = SimpleNamespace(
+        database_path=database_path, calendar_store_path=calendar_store_path,
+        caldav_timezone="Europe/Berlin", uncertain_threshold_percent=60,
+    )
+    mails = text["existing_mails"]
+    room = text["parent_evening"][1]
+    findings = (
+        (31, {"title": yoga, "start": _day(1, "19:00"), "end": _day(1, "20:00"), "confidence": 0.95, "person": "Sam"}, mails[0], "archive"),
+        (32, {"title": evening, "start": _day(1, "19:30"), "end": _day(1, "21:00"), "location": room, "confidence": 0.9, "person": "Sam"}, mails[1], "list"),
+        (33, {"title": evening, "start": _day(1, "19:30"), "end": _day(1, "21:00"), "confidence": 0.9, "person": "Sam"}, mails[2], "hide"),
+        (34, {"title": doctor, "start": _day(4, "09:00"), "end": _day(4, "09:30"), "confidence": 0.9, "person": "Ben"}, mails[3], "list"),
+    )
+    for uid, event, (subject, sender), how in findings:
+        result = existing_events.check_event(probe, event, sender=sender)
+        if result.state:
+            event.update(existing_state=result.state, existing_ref=result.ref, existing_diff=result.diff)
+            if result.state == "identical":
+                event["existing_archive" if how == "archive" else "hidden_reason"] = True if how == "archive" else db.EXISTING_REASON
+        _save(database_path, uid, [event], subject, sender)
     for seconds, ok in ((95, True), (140, True), (60, False), (210, True)):
         db.record_ai_run(database_path, seconds, ok, "demo-model")
     logger.info("Demo-Modus: Beispieldaten angelegt (%s).", language)

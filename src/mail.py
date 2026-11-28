@@ -448,6 +448,8 @@ def analyze_message(
     label: str,
     *,
     use_ai: bool = True,
+    source_key: str | None = None,
+    reanalysis: bool = False,
 ) -> list[dict[str, Any]]:
     """Termine einer Mail: Kalendereinladungen direkt, Rest per KI.
 
@@ -554,7 +556,124 @@ def analyze_message(
             len(events),
             source["subject"],
         )
+    _check_existing(settings, source, events, source_key=source_key, reanalysis=reanalysis)
     return events
+
+
+# ---------- Schon vorhandene Termine erkennen ----------
+
+MAX_AI_COMPARISONS = 6  # KI-Nachfragen je Mail (Zweitprüfung und Termine zur selben Uhrzeit)
+STALE_CALENDAR_MINUTES = 10  # älterer Stand: Kalendersicherung im Hintergrund anstoßen
+VERY_STALE_CALENDAR_MINUTES = 24 * 60  # noch älter (oder nie): keine Automatik
+
+_backup_trigger: Any = None
+
+
+def set_backup_trigger(callback: Any) -> None:
+    """Die App meldet hier, wie sich die Kalendersicherung im Hintergrund anstoßen lässt
+    (mail.py darf app.py nicht importieren)."""
+    global _backup_trigger
+    _backup_trigger = callback
+
+
+def _comparison_callback(settings: Settings) -> Any:
+    """KI-Nachfrage für unklare Treffer – nur Titel, Zeiten und Ort gehen an die KI."""
+    if not getattr(settings, "existing_check_ai", False) or not settings.ai_base_url or not settings.ai_model:
+        return None
+    budget = {"left": MAX_AI_COMPARISONS}
+
+    def compare(found: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any] | None:
+        if budget["left"] <= 0:
+            return None
+        budget["left"] -= 1
+        return ai.compare_events(
+            settings.ai_base_url, settings.ai_api_key, settings.ai_model,
+            min(settings.ai_timeout_seconds, 30), found, existing,
+        )
+
+    return compare
+
+
+def _check_existing(
+    settings: Settings,
+    source: dict[str, str],
+    events: list[dict[str, Any]],
+    *,
+    source_key: str | None = None,
+    reanalysis: bool = False,
+) -> None:
+    """Jeden neuen Fund mit vorhandenen Terminen abgleichen (siehe existing_events.py).
+
+    Fehler hier dürfen die Mail nie scheitern lassen – dann gilt der Fund wie bisher
+    als normaler Vorschlag.
+    """
+    mode = getattr(settings, "existing_check_mode", "off")
+    if mode not in ("trial", "auto") or not events:
+        return
+    try:
+        _check_existing_unsafe(settings, source, events, mode, source_key, reanalysis)
+    except Exception as error:
+        logger.warning(
+            "Abgleich mit vorhandenen Terminen fehlgeschlagen (%s); die Funde werden normal verarbeitet.",
+            type(error).__name__,
+        )
+
+
+def _check_existing_unsafe(
+    settings: Settings,
+    source: dict[str, str],
+    events: list[dict[str, Any]],
+    mode: str,
+    source_key: str | None,
+    reanalysis: bool,
+) -> None:
+    from . import calendar_backup, existing_events
+
+    age = calendar_backup.last_sync_age_minutes(settings.calendar_store_path)
+    if (age is None or age > STALE_CALENDAR_MINUTES) and _backup_trigger is not None:
+        try:
+            _backup_trigger()  # nicht blockierend; wirkt für die nächsten Mails
+        except Exception as error:
+            logger.debug("Kalendersicherung ließ sich nicht anstoßen: %s", error)
+    if mode == "auto" and (reanalysis or age is None or age > VERY_STALE_CALENDAR_MINUTES):
+        if not reanalysis:
+            logger.info("Kalendersicherung zu alt für die Automatik – Funde landen im Probelauf unter „Ausgeblendet“.")
+        mode = "trial"  # Nutzeraktion bzw. unsicherer Stand: nie automatisch archivieren
+    claimed: set[tuple[str, str, str]] = set()
+    compare = _comparison_callback(settings)
+    counts = {"identical": 0, "supplemented": 0, "changed": 0, "unclear": 0}
+    verdicts: dict[str, int] = {}
+    for event in events:
+        if event.get("action", "new") != "new" or event.get("hidden_reason"):
+            continue
+        result = existing_events.check_event(
+            settings, event, sender=source["sender"], claimed=claimed,
+            exclude_source_key=source_key, compare=compare,
+        )
+        if result.state is None:
+            continue
+        event["existing_state"] = result.state
+        event["existing_ref"] = result.ref
+        event["existing_diff"] = result.diff
+        counts[result.state] += 1
+        if result.ai:
+            verdicts[result.ai] = verdicts.get(result.ai, 0) + 1
+        if result.state == "identical":
+            if mode == "auto" and result.safe:
+                event["existing_archive"] = True
+            else:
+                event["hidden_reason"] = db.EXISTING_REASON
+    if any(counts.values()):
+        logger.info(
+            "Abgleich mit vorhandenen Terminen (%s): %d identisch, %d mit Ergänzung, %d abweichend, %d unklar.",
+            "Automatik" if mode == "auto" else "Probelauf",
+            counts["identical"], counts["supplemented"], counts["changed"], counts["unclear"],
+        )
+    if verdicts:
+        logger.info(
+            "KI-Zweitprüfung beim Abgleich: %d bestätigt, %d anderer Termin, %d unsicher.",
+            verdicts.get("same", 0), verdicts.get("different", 0), verdicts.get("unsure", 0),
+        )
 
 
 class ReanalysisError(Exception):
@@ -675,7 +794,8 @@ def _poll_single(settings: Settings) -> None:
                 )
                 try:
                     events = analyze_message(
-                        settings, message, source, f"E-Mail {index}/{len(uids)} (UID {uid})"
+                        settings, message, source, f"E-Mail {index}/{len(uids)} (UID {uid})",
+                        source_key=source_key,
                     )
                 except Exception as error:
                     if isinstance(error, ValueError):
@@ -724,7 +844,8 @@ def _poll_single(settings: Settings) -> None:
                     db.mark_message_skipped(settings.database_path, source_key)
                     # Termine aus Kalendereinladungen gehen trotzdem nicht verloren.
                     events = analyze_message(
-                        settings, message, source, f"E-Mail UID {uid}", use_ai=False
+                        settings, message, source, f"E-Mail UID {uid}", use_ai=False,
+                        source_key=source_key,
                     )
             db.save_processed_message(
                 settings.database_path,

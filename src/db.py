@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -6,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .i18n import _
-from .person_learning import title_similarity
+from .person_learning import normalized_title, sender_key as _sender_key, title_similarity
 
 
 SHARED_ACTOR = "Gemeinsamer Zugang (Person nicht feststellbar)"
@@ -147,6 +148,18 @@ def initialize(database_path: str) -> None:
                 model TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS ai_runs_started ON ai_runs(started_at);
+            CREATE TABLE IF NOT EXISTS decision_fingerprints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fingerprint TEXT NOT NULL,
+                start_key TEXT NOT NULL,
+                title_norm TEXT NOT NULL,
+                sender_key TEXT NOT NULL,
+                decision TEXT NOT NULL CHECK(decision IN ('transferred', 'dismissed')),
+                suggestion_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS decision_fingerprints_lookup
+                ON decision_fingerprints(fingerprint, id);
             CREATE TABLE IF NOT EXISTS suggestion_meta (
                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                 version INTEGER NOT NULL
@@ -199,6 +212,10 @@ def initialize(database_path: str) -> None:
             ("hidden_reason", "TEXT"),
             ("reminder", "TEXT"),
             ("dismiss_reason", "TEXT"),
+            ("existing_state", "TEXT"),
+            ("existing_ref", "TEXT"),
+            ("existing_diff", "TEXT"),
+            ("existing_checked_at", "TEXT"),
         ):
             if column not in columns:
                 connection.execute(
@@ -400,8 +417,9 @@ def _insert_suggestion(
             location, person, notes, confidence, source_subject,
             source_sender, source_received_at, source_part, assignment_source,
             possible_duplicate_of, created_at, recurrence,
-            source_quote, quote_source, hidden_reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_quote, quote_source, hidden_reason,
+            existing_state, existing_ref, existing_diff, existing_checked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             source_key,
@@ -427,6 +445,10 @@ def _insert_suggestion(
             event.get("quote"),
             event.get("quote_source"),
             event.get("hidden_reason"),
+            event.get("existing_state"),
+            _json_or_none(event.get("existing_ref")),
+            _json_or_none(event.get("existing_diff")),
+            now if event.get("existing_state") else None,
         ),
     )
     connection.execute(
@@ -445,12 +467,34 @@ def _insert_suggestion(
                         "ai" if event.get("person") else "unassigned",
                     ),
                     "possible_duplicate_of": duplicate_of,
+                    "existing_state": event.get("existing_state"),
                 }
             ),
             now,
         ),
     )
-    return int(inserted_suggestion.lastrowid)
+    suggestion_id = int(inserted_suggestion.lastrowid)
+    if event.get("existing_archive"):
+        # Automatik: eindeutig schon vorhanden → direkt mit Info ins Archiv
+        connection.execute("UPDATE suggestions SET dismissed = 1 WHERE id = ?", (suggestion_id,))
+        connection.execute(
+            "INSERT INTO suggestion_history (suggestion_id, action, actor, details, created_at) "
+            "VALUES (?, 'existing_archived', ?, ?, ?)",
+            (
+                suggestion_id,
+                "Automatische Erkennung",
+                json.dumps(
+                    {"mode": "auto", "ref": event.get("existing_ref"), "diff": event.get("existing_diff")},
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+    return suggestion_id
+
+
+def _json_or_none(value: Any) -> str | None:
+    return json.dumps(value, ensure_ascii=False) if value else None
 
 
 def save_processed_message(
@@ -640,6 +684,11 @@ def _decode_suggestion(row: sqlite3.Row) -> dict[str, Any]:
         result["recurrence"] = json.loads(raw) if raw else None
     except (TypeError, ValueError):
         result["recurrence"] = None
+    for key in ("existing_ref", "existing_diff"):
+        try:
+            result[key] = json.loads(result[key]) if result.get(key) else None
+        except (TypeError, ValueError):
+            result[key] = None
     return result
 
 
@@ -851,7 +900,7 @@ def add_suggestion_history(
         )
 
 
-ARCHIVE_ACTIONS = ("archived", "auto_archived", "exported", "cancelled")
+ARCHIVE_ACTIONS = ("archived", "auto_archived", "exported", "cancelled", "existing_archived", "existing_updated")
 
 
 def archive_events(database_path: str) -> dict[int, dict[str, str]]:
@@ -1003,7 +1052,68 @@ def mark_suggestion_cancelled(
     return cursor.rowcount > 0
 
 
+def archive_existing(database_path: str, suggestion_ids: list[int], mode: str = "manual") -> int:
+    """Funde, die schon vorhanden sind (Probelauf: unter „Ausgeblendet“), mit Info ins Archiv.
+
+    Das gilt nicht als „Entfernt“ und merkt sich keine Entscheidung des Nutzers –
+    der Termin existiert ja. Gibt die Zahl der archivierten Vorschläge zurück.
+    """
+    archived = 0
+    for suggestion_id in dict.fromkeys(int(value) for value in suggestion_ids):
+        with connect(database_path) as connection:
+            row = connection.execute(
+                "SELECT existing_ref, existing_diff FROM suggestions "
+                "WHERE id = ? AND dismissed = 0 AND hidden_reason = ?",
+                (suggestion_id, EXISTING_REASON),
+            ).fetchone()
+            if row is None:
+                continue
+            connection.execute("UPDATE suggestions SET dismissed = 1 WHERE id = ?", (suggestion_id,))
+        add_suggestion_history(
+            database_path, suggestion_id, "existing_archived",
+            {"mode": mode, "ref": json.loads(row["existing_ref"] or "null"),
+             "diff": json.loads(row["existing_diff"] or "null")},
+        )
+        archived += 1
+    return archived
+
+
+def archive_updated(database_path: str, suggestion_id: int, details: dict[str, Any]) -> bool:
+    """Der Fund wurde in einen vorhandenen iCloud-Termin übernommen (auf Knopfdruck) → ins Archiv.
+
+    Das ist eine Entscheidung des Nutzers: Der Fund wird als übertragen gemerkt, damit eine
+    Erinnerungsmail dazu sofort als „schon vorhanden“ erkannt wird.
+    """
+    with connect(database_path) as connection:
+        cursor = connection.execute(
+            "UPDATE suggestions SET dismissed = 1 WHERE id = ? AND dismissed = 0", (suggestion_id,)
+        )
+    if not cursor.rowcount:
+        return False
+    add_suggestion_history(database_path, suggestion_id, "existing_updated", details)
+    record_decision(database_path, suggestion_id, "transferred")
+    return True
+
+
+def archive_existing_direct(database_path: str, suggestion_id: int, details: dict[str, Any]) -> bool:
+    """Wie archive_existing, aber für einen sichtbaren Vorschlag (z. B. wenn iCloud schon alles enthält)."""
+    with connect(database_path) as connection:
+        cursor = connection.execute(
+            "UPDATE suggestions SET dismissed = 1 WHERE id = ? AND dismissed = 0", (suggestion_id,)
+        )
+    if cursor.rowcount:
+        add_suggestion_history(database_path, suggestion_id, "existing_archived", details)
+    return bool(cursor.rowcount)
+
+
 def dismiss_suggestion(database_path: str, suggestion_id: int) -> bool:
+    with connect(database_path) as connection:
+        probe = connection.execute(
+            "SELECT 1 FROM suggestions WHERE id = ? AND dismissed = 0 AND hidden_reason = ?",
+            (suggestion_id, EXISTING_REASON),
+        ).fetchone()
+    if probe is not None:
+        return archive_existing(database_path, [suggestion_id], "manual") > 0
     with connect(database_path) as connection:
         cursor = connection.execute(
             "UPDATE suggestions SET dismissed = 1 WHERE id = ?",
@@ -1011,6 +1121,7 @@ def dismiss_suggestion(database_path: str, suggestion_id: int) -> bool:
         )
     if cursor.rowcount:
         add_suggestion_history(database_path, suggestion_id, "archived")
+        record_decision(database_path, suggestion_id, "dismissed")
     return cursor.rowcount > 0
 
 
@@ -1155,12 +1266,70 @@ def mark_suggestion_exported(
             "exported",
             {"calendar": calendar_name},
         )
+        record_decision(database_path, suggestion_id, "transferred")
     return cursor.rowcount > 0
+
+
+# ---------- Entscheidungsgedächtnis (Fingerabdrücke) ----------
+
+DECISION_KEEP_DAYS = 400
+
+
+def decision_fingerprint(starts_at: str, title: str, sender: str) -> tuple[str, str, str, str]:
+    """(Hash, Start, normalisierter Titel, Absenderadresse) eines Fundes."""
+    start_key = _normalized_start(str(starts_at))
+    title_norm = normalized_title(title)
+    sender_value = _sender_key(sender or "")
+    digest = hashlib.sha256("\n".join((start_key, title_norm, sender_value)).encode("utf-8")).hexdigest()
+    return digest, start_key, title_norm, sender_value
+
+
+def record_decision(database_path: str, suggestion_id: int, decision: str) -> None:
+    """Merkt sich eine Entscheidung des Nutzers (übertragen / entfernt) für spätere Funde.
+
+    Automatische Archivierungen („schon vorhanden“) landen bewusst nicht hier –
+    sonst gälte ein Fehlalarm dauerhaft als Wille des Nutzers.
+    """
+    now = datetime.now(timezone.utc)
+    with connect(database_path) as connection:
+        row = connection.execute(
+            "SELECT title, starts_at, source_sender FROM suggestions WHERE id = ?", (suggestion_id,)
+        ).fetchone()
+        if row is None:
+            return
+        digest, start_key, title_norm, sender_value = decision_fingerprint(
+            row["starts_at"], row["title"], row["source_sender"]
+        )
+        if not title_norm:
+            return
+        connection.execute(
+            "INSERT INTO decision_fingerprints "
+            "(fingerprint, start_key, title_norm, sender_key, decision, suggestion_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (digest, start_key, title_norm, sender_value, decision, suggestion_id, now.isoformat()),
+        )
+        connection.execute(
+            "DELETE FROM decision_fingerprints WHERE created_at < ?",
+            ((now - timedelta(days=DECISION_KEEP_DAYS)).isoformat(),),
+        )
+
+
+def find_decision(database_path: str, starts_at: str, title: str, sender: str) -> dict[str, Any] | None:
+    """Jüngste gemerkte Entscheidung zu genau diesem Fund (Start, Titel, Absender)."""
+    digest = decision_fingerprint(starts_at, title, sender)[0]
+    with connect(database_path) as connection:
+        row = connection.execute(
+            "SELECT decision, suggestion_id, created_at FROM decision_fingerprints "
+            "WHERE fingerprint = ? ORDER BY id DESC LIMIT 1",
+            (digest,),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 # ---------- Ausgeblendete Absender ----------
 
 NEWSLETTER_REASON = "newsletter"
+EXISTING_REASON = "existing"  # Probelauf: Fund steht (wahrscheinlich) schon in iCloud
 _MULTI_PART_SUFFIXES = {"co", "com", "org", "net", "ac", "gv", "or", "ne"}
 
 
@@ -1243,7 +1412,8 @@ def auto_export_candidates(database_path: str, after_id: int, now: str) -> list[
             "SELECT id, title, person, confidence, source_sender, starts_at FROM suggestions "
             "WHERE id > ? AND dismissed = 0 AND hidden_reason IS NULL AND icloud_exported_at IS NULL "
             "AND cancelled_at IS NULL AND person IS NOT NULL AND person != '' "
-            "AND possible_duplicate_of IS NULL AND substr(starts_at, 1, 10) >= substr(?, 1, 10) "
+            "AND possible_duplicate_of IS NULL AND existing_state IS NULL "
+            "AND substr(starts_at, 1, 10) >= substr(?, 1, 10) "
             "ORDER BY id",
             (after_id, now),
         )]

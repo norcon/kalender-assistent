@@ -994,3 +994,22 @@ a.menu-item { text-decoration: none; }
   .field-label { padding-top: 0; }
   .backup-section { padding: .9rem 1rem; }
 }
+
+/* ---------- Schon vorhandene Termine (ab 0.35) ---------- */
+
+.existing-info { margin: .6rem 0 .2rem; padding: .6rem .8rem; border-radius: .7rem; background: var(--surface-2); border-left: 4px solid var(--border); font-size: .92rem; }
+.existing-info.existing-changed, .existing-info.existing-supplemented { border-left-color: var(--warn-border); background: var(--warn-soft); }
+.existing-info.existing-identical { border-left-color: var(--dot-ok); }
+.existing-head { margin: 0; }
+.existing-badge { display: inline-block; margin-right: .3rem; padding: .05rem .55rem; border-radius: 999px; background: var(--neutral-soft); color: var(--text); font-size: .78rem; font-weight: 700; }
+.existing-changed .existing-badge, .existing-supplemented .existing-badge { background: var(--warn-border); color: #fff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .existing-changed .existing-badge, :root:not([data-theme="light"]) .existing-supplemented .existing-badge { color: #1e1a0a; } }
+:root[data-theme="dark"] .existing-changed .existing-badge, :root[data-theme="dark"] .existing-supplemented .existing-badge { color: #1e1a0a; }
+.existing-lines { margin: .4rem 0 0; padding-left: 1.1rem; }
+.existing-lines li { margin: .15rem 0; }
+.existing-diff { font-weight: 600; }
+.choices-note { margin: .6rem 0 0; }
+.hidden-bulk { margin: .6rem 0; }
+.status-badge.status-existing { background: var(--primary-soft); color: var(--primary); }
+.existing-actions { margin: .6rem 0 .1rem; }
+.existing-actions .update-existing-button { width: 100%; }

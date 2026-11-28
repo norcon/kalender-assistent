@@ -25,6 +25,7 @@
       {% set uncertain = item.confidence < uncertain_threshold %}
       {% set when = when_labels.get(item.id) %}
       {% set view = day_views.get(item.id) %}
+      {% set existing = existing_views.get(item.id) %}
       {% set add_label = _("Hinzufügen") %}
       <article id="suggestion-{{ item.id }}" class="card{% if uncertain %} uncertain{% endif %}"
                data-suggestion-id="{{ item.id }}"
@@ -76,7 +77,7 @@
             </p>
           {% endif %}
         </div>
-        {% set has_flags = uncertain or (view and (view.matches or view.overlaps_same_calendar)) or item.possible_duplicate_of %}
+        {% set has_flags = uncertain or (view and ((view.matches and not existing) or view.overlaps_same_calendar)) or item.possible_duplicate_of %}
         {% if has_flags %}
           <div class="flags">
             {% if view and view.overlaps_same_calendar %}
@@ -88,7 +89,7 @@
                 </div>
               </details>
             {% endif %}
-            {% if view and view.matches %}
+            {% if view and view.matches and not existing %}
               <details class="flag flag-warn">
                 <summary>{{ _("Evtl. schon in iCloud") }}</summary>
                 <div class="flag-body">
@@ -112,6 +113,24 @@
             {% endif %}
           </div>
         {% endif %}
+        {% if existing %}
+          <div class="existing-info existing-{{ existing.state }}">
+            <p class="existing-head"><span class="existing-badge">{{ existing.label }}</span> {{ existing.headline }}</p>
+            {% if existing.differences or existing.additions %}
+              <ul class="existing-lines">
+                {% for text in existing.differences %}<li class="existing-diff">{{ text }}</li>{% endfor %}
+                {% for text in existing.additions %}<li class="existing-add">{{ text }}</li>{% endfor %}
+              </ul>
+            {% endif %}
+            {% if existing.ai %}<p class="meta">{{ _("Von der KI eingeschätzt.") }}</p>{% endif %}
+            {% if existing.can_update %}
+              <div class="existing-actions">
+                <button type="button" class="update-existing-button" data-suggestion-id="{{ item.id }}" {% if not caldav_configured %}disabled{% endif %}
+                        data-confirm="{{ _("Den vorhandenen Termin „{title}“ im iCloud-Kalender „{calendar}“ aktualisieren?", title=existing.summary, calendar=existing.calendar) }}&#10;&#10;{% for line in existing.update_lines %}• {{ line }}&#10;{% endfor %}&#10;{{ _("Alles andere am Termin bleibt unverändert. Der alte Stand bleibt in der Kalendersicherung abrufbar.") }}">{{ _("Vorhandenen Termin aktualisieren") }}</button>
+              </div>
+            {% endif %}
+          </div>
+        {% endif %}
         {% set hint = hide_hints.get(item.id) %}
         {% if hint %}
           <div class="notice compact hide-hint">
@@ -127,6 +146,7 @@
           <p class="export-feedback" role="status" aria-live="polite"></p>
           <button type="button" class="export-button secondary" data-action="resend" data-suggestion-id="{{ item.id }}" {% if not caldav_configured %}disabled{% endif %}>{{ _("Erneut an iCloud senden") }}</button>
         {% else %}
+          {% if existing and existing.kind == "icloud" %}<p class="meta choices-note">{{ _("Trotzdem als zusätzlichen Termin anlegen:") }}</p>{% endif %}
           <div class="calendar-choices" role="group" aria-label="{{ _("„{title}“ in iCloud-Kalender übernehmen", title=item.title) }}">
             {% for person in people %}
               <button type="button" class="export-button calendar-choice{% if item.person == person %} suggested{% endif %}{% if calendar_colors.get(person) %} has-color{% endif %}" style="--cal-color: {{ calendar_colors.get(person, 'transparent') }}" data-action="export" data-calendar="{{ person }}" data-suggestion-id="{{ item.id }}" {% if not caldav_configured %}disabled{% endif %}{% if item.person == person %} title="{{ _("Aktueller Zielkalender") }}"{% endif %}>{{ person }}{% if item.person == person %}<span class="visually-hidden"> ({{ _("aktueller Zielkalender") }})</span>{% endif %}</button>
@@ -215,8 +235,14 @@
   {% endif %}
   {% if hidden_suggestions %}
     <details class="hidden-suggestions" id="hidden-suggestions">
-      <summary>{{ _("{count} ausgeblendet", count=hidden_suggestions|length) }} <span class="meta">– {{ _("Newsletter und ausgeblendete Absender") }}</span></summary>
-      <p class="meta">{{ _("Diese Vorschläge stammen von ausgeblendeten Absendern oder aus Newslettern mit unsicherer Erkennung. „Einblenden“ holt einen Vorschlag in die Liste oben.") }} <a href="/korrekturen#absender">{{ _("Regeln verwalten") }}</a></p>
+      <summary>{{ _("{count} ausgeblendet", count=hidden_suggestions|length) }} <span class="meta">– {{ _("Newsletter, ausgeblendete Absender und schon Vorhandenes") }}</span></summary>
+      <p class="meta">{{ _("Diese Vorschläge stammen von ausgeblendeten Absendern, aus Newslettern mit unsicherer Erkennung oder stehen schon als Termin da. „Einblenden“ holt einen Vorschlag in die Liste oben.") }} <a href="/korrekturen#absender">{{ _("Regeln verwalten") }}</a></p>
+      {% set existing_hidden = hidden_suggestions|selectattr("hidden_reason", "equalto", existing_reason)|list %}
+      {% if existing_hidden %}
+        <div class="hidden-bulk">
+          <button type="button" class="secondary" id="archive-existing" data-ids="{{ existing_hidden|map(attribute="id")|join(",") }}" data-confirm="{{ _("Alle {count} als schon vorhanden archivieren? Sie landen mit Info im Archiv (Status „Schon vorhanden“) und lassen sich dort zurückholen.", count=existing_hidden|length) }}">{{ _("Alle {count} als vorhanden archivieren", count=existing_hidden|length) }}</button>
+        </div>
+      {% endif %}
       <ul class="hidden-list">
         {% for item in hidden_suggestions %}
           <li class="hidden-item" data-suggestion-id="{{ item.id }}" data-title="{{ item.title }}">
@@ -224,7 +250,7 @@
               <strong>{{ item.title }}</strong>
               <span>{{ item.starts_at|event_range(item.ends_at) }}</span>
               <span class="meta">{{ item.source_subject }} · {{ item.source_sender }}</span>
-              <span class="meta hidden-reason">{% if item.hidden_reason == newsletter_reason %}{{ _("Grund: Newsletter, KI-Sicherheit {percent} %", percent=(item.confidence * 100)|round|int) }}{% else %}{{ _("Grund: Absender {pattern} ausgeblendet", pattern=item.hidden_reason) }}{% endif %}</span>
+              <span class="meta hidden-reason">{% if item.hidden_reason == existing_reason %}{{ existing_views.get(item.id).headline if existing_views.get(item.id) else _("Steht schon als Termin da") }}{% elif item.hidden_reason == newsletter_reason %}{{ _("Grund: Newsletter, KI-Sicherheit {percent} %", percent=(item.confidence * 100)|round|int) }}{% else %}{{ _("Grund: Absender {pattern} ausgeblendet", pattern=item.hidden_reason) }}{% endif %}</span>
             </div>
             <div class="hidden-actions">
               <button type="button" class="secondary unhide-button">{{ _("Einblenden") }}<span class="visually-hidden">: {{ item.title }}</span></button>

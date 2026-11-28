@@ -3,6 +3,7 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
+from typing import Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
@@ -800,6 +801,53 @@ def fetch_events(
             if href and etag is not None and data is not None and data.text:
                 result[_href_path(href)] = ((etag.text or "").strip(), data.text)
     return result
+
+
+class EventChanged(Exception):
+    """Der Termin wurde in iCloud verändert, seit er geprüft wurde (ETag passt nicht)."""
+
+
+class EventMissing(Exception):
+    """Der Termin existiert in iCloud nicht mehr."""
+
+
+def update_event_resource(
+    client: httpx.Client, calendar_url: str, filename: str, transform: Callable[[str], str | None]
+) -> str:
+    """Holt einen Termin frisch, lässt `transform` ihn ändern und schreibt ihn bedingt zurück.
+
+    `transform(ics)` gibt den neuen iCalendar-Text zurück (oder None: nichts zu ändern; dann
+    wird nicht geschrieben) und darf `EventChanged` oder eigene Fehler auslösen. Geschrieben
+    wird nur mit If-Match auf den eben gelesenen ETag – hat sich der Termin dazwischen
+    geändert, antwortet iCloud mit 412 und es wird nichts überschrieben.
+    Ergebnis: "updated" oder "unchanged".
+    """
+    event_url = urljoin(calendar_url.rstrip("/") + "/", filename)
+    current = client.get(event_url)
+    if current.status_code in (404, 410):
+        raise EventMissing()
+    if current.status_code != 200:
+        raise httpx.HTTPStatusError(
+            f"CalDAV GET returned HTTP {current.status_code}", request=current.request, response=current
+        )
+    etag = current.headers.get("ETag")
+    if not etag:
+        raise ValueError("Der Kalenderserver lieferte keinen ETag; sicheres Ändern ist nicht möglich.")
+    updated = transform(current.text)
+    if updated is None:
+        return "unchanged"
+    response = client.put(
+        event_url,
+        headers={"Content-Type": "text/calendar; charset=utf-8", "If-Match": etag},
+        content=updated.encode("utf-8"),
+    )
+    if response.status_code == 412:
+        raise EventChanged()
+    if response.status_code not in (200, 201, 204):
+        raise httpx.HTTPStatusError(
+            f"CalDAV update returned HTTP {response.status_code}", request=response.request, response=response
+        )
+    return "updated"
 
 
 def restore_event_resource(

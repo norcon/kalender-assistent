@@ -85,6 +85,8 @@ class Settings:
     backup_hour: int = 3
     backup_keep_days: int = 14
     uncertain_threshold_percent: int = 60
+    existing_check_mode: str = "trial"  # off | trial | auto (siehe existing_events.py)
+    existing_check_ai: bool = True
     calendar_backup_minutes: int = 60
     reminder_minutes: int = 60
     allday_reminder_hour: int = 18

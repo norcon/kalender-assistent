@@ -30,6 +30,8 @@ HISTORY_LABELS = {
     "resent": "Erneut an iCloud gesendet",
     "archived": "Archiviert",
     "auto_archived": "Automatisch archiviert (Termin vorbei)",
+    "existing_archived": "Archiviert (steht schon als Termin vorhanden)",
+    "existing_updated": "Vorhandenen iCloud-Termin aktualisiert",
     "restored": "Aus dem Archiv wiederhergestellt",
     "dismiss_undone": "Entfernen rückgängig gemacht",
     "email_change_reopened": "Ablehnung der Folge-Mail rückgängig gemacht",

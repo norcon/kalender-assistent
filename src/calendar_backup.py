@@ -648,6 +648,19 @@ def change_points(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return points
 
 
+def find_current_event(store_path: str, calendar: str, uid: str) -> dict[str, Any] | None:
+    """Aktueller Stand eines Termins im Kalenderstand: Dateipfad (href) und ETag."""
+    if not uid or not Path(store_path).exists():
+        return None
+    with closing(connect(store_path)) as connection:
+        row = connection.execute(
+            "SELECT p.calendar, p.href, p.etag FROM presence p JOIN event_versions v ON v.hash = p.version_hash "
+            "WHERE p.valid_to IS NULL AND p.calendar = ? AND v.uid = ? LIMIT 1",
+            (calendar, uid),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def get_version(store_path: str, presence_id: int) -> dict[str, Any] | None:
     with closing(connect(store_path)) as connection:
         row = connection.execute(
@@ -820,3 +833,87 @@ def events_on_day(store_path: str, day: date, timezone_name: str) -> list[dict[s
         )
     result.sort(key=lambda item: (not item["all_day"], item["start"], item["summary"] or ""))
     return result
+
+
+def events_in_range(
+    store_path: str,
+    day_from: date,
+    day_to: date,
+    timezone_name: str,
+    excluded: set[str] | frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Aktuelle iCloud-Termine von day_from bis day_to (einschließlich), mit Ort.
+
+    Wie events_on_day, aber für einen Zeitraum und mit Ort, Serien-Kennzeichen
+    und Dateipfad (href). Serientermine erscheinen je Vorkommen im Zeitraum
+    (recurring=True). Kalender in excluded werden übersprungen.
+    """
+    if not Path(store_path).exists():
+        return []
+    before, after = (day_from - timedelta(days=1)).isoformat(), (day_to + timedelta(days=1)).isoformat()
+    with closing(connect(store_path)) as connection:
+        rows = connection.execute(
+            """
+            SELECT p.calendar, p.href, v.uid, v.summary, v.dtstart, v.dtend, v.location,
+                   v.rrule, v.exdates
+            FROM presence p JOIN event_versions v ON v.hash = p.version_hash
+            WHERE p.valid_to IS NULL AND substr(v.dtstart, 1, 10) <= :after AND (
+                v.rrule IS NOT NULL OR substr(COALESCE(v.dtend, v.dtstart), 1, 10) >= :before
+            )
+            """,
+            {"before": before, "after": after},
+        ).fetchall()
+    window_start = datetime.combine(day_from, datetime.min.time())
+    window_end = datetime.combine(day_to, datetime.min.time()) + timedelta(days=1)
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        if row["calendar"] in excluded:
+            continue
+        start = formatting.parse_event_value(row["dtstart"], timezone_name)
+        if start is None:
+            continue
+        end = formatting.parse_event_value(row["dtend"], timezone_name) if row["dtend"] else None
+        all_day = start[1] is None
+        begin = start[1] or datetime.combine(start[0], datetime.min.time())
+        if end is not None:
+            finish = end[1] or datetime.combine(end[0], datetime.min.time())
+        else:
+            finish = begin + (timedelta(days=1) if all_day else timedelta(0))
+        duration = max(finish - begin, timedelta(0))
+        base = {
+            "calendar": row["calendar"],
+            "href": row["href"],
+            "uid": row["uid"],
+            "summary": row["summary"],
+            "all_day": all_day,
+            "location": row["location"] or "",
+            "recurring": bool(row["rrule"]),
+        }
+        if row["rrule"]:
+            rule = rule_from_rrule(row["rrule"], start[0], json.loads(row["exdates"] or "[]"))
+            if rule is None:
+                continue
+            day = day_from
+            while day <= day_to:
+                if recurrence.is_occurrence(rule, start[0], day):
+                    occurrence = datetime.combine(day, begin.time())
+                    result.append({**base, "start": occurrence, "end": occurrence + duration})
+                day += timedelta(days=1)
+        elif begin < window_end and (finish > window_start or (duration == timedelta(0) and begin >= window_start)):
+            result.append({**base, "start": begin, "end": finish})
+    result.sort(key=lambda item: (item["start"], item["summary"] or ""))
+    return result
+
+
+def last_sync_age_minutes(store_path: str, now: datetime | None = None) -> float | None:
+    """Minuten seit der letzten abgeschlossenen Kalendersicherung (None = noch nie)."""
+    latest = list_snapshots(store_path, limit=1)
+    if not latest:
+        return None
+    try:
+        taken = datetime.fromisoformat(str(latest[0]["taken_at"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return None
+    if taken.tzinfo is None:
+        taken = taken.replace(tzinfo=timezone.utc)
+    return max(((now or datetime.now(timezone.utc)) - taken).total_seconds() / 60, 0.0)

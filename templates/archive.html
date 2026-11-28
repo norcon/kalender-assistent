@@ -45,6 +45,8 @@
         {{ _("Archiviert {date}", date=item.archived_at|timestamp) }}
       </p>
       {% if item.icloud_exported_at %}<p class="meta">{{ _("Nach iCloud-Kalender „{calendar}“ übertragen.", calendar=item.icloud_calendar) }}</p>{% endif %}
+      {% if item.existing_view %}<p class="meta">{{ item.existing_view.headline }}</p>{% endif %}
+      {% if item.update_note %}<p class="meta">{{ item.update_note }}</p>{% endif %}
       {% if item.cancelled_at %}<p class="meta">{% if item.icloud_deleted_at %}{{ _("Absage bestätigt; der iCloud-Eintrag wurde entfernt.") }}{% else %}{{ _("Absage bestätigt.") }}{% endif %}</p>{% endif %}
       <details>
         <summary>{{ _("Details und Verlauf") }}</summary>

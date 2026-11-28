@@ -4,6 +4,35 @@ Versionsschema: `MAJOR.MINOR.PATCH` – MINOR für neue Funktionen, PATCH für
 Korrekturen und kleine Anpassungen. Die aktuelle Version steht in
 `src/version.py` und im Footer jeder Seite.
 
+## 0.35.0 – 2026-11-28
+
+- **Schon vorhandene Termine erkennen:** Jeder neue Fund aus einer Mail wird mit
+  den iCloud-Terminen (Stand der Kalendersicherung, alle Kalender, ±14 Tage),
+  früheren Vorschlägen und dem Entscheidungsgedächtnis (was du übertragen oder
+  entfernt hast) verglichen – nach festen Regeln, Ziffern im Titel zählen mit.
+- **Genau derselbe Termin** landet im Probelauf (Standard) unter
+  „Ausgeblendet“, mit der Einstellung „Automatisch archivieren“ gleich mit Info
+  im Archiv (neuer Status „Schon vorhanden“), ohne Benachrichtigung. „Alle als
+  vorhanden archivieren“ räumt den Probelauf auf.
+- **Ergänzt / weicht ab / ähnlich:** Der Vorschlag bleibt in der Liste; die
+  Karte zeigt, was anders ist („Uhrzeit: 19:00 statt 19:30“, „Ort ergänzt: Raum
+  12“, „verschoben?“). Serien werden nur angezeigt.
+- **Vorhandenen Termin aktualisieren:** Bei „Ergänzt“ und „Weicht ab“ übernimmt
+  ein Knopf die neuen Angaben (Titel, Zeit/Datum/Ende, Ort; Hinweise werden an
+  die Beschreibung angehängt) in den vorhandenen iCloud-Termin. Die Rückfrage
+  listet die Änderungen; geändert werden nur diese Felder, geschrieben wird nur,
+  wenn der Termin sich dazwischen nicht geändert hat. Serien und Termine mit
+  Teilnehmern bleiben unberührt. Der Vorschlag wandert mit Info ins Archiv
+  („Termin aktualisiert“).
+- **KI als Zweitprüfung:** „Genau derselbe Termin“ wird nur noch automatisch
+  archiviert, wenn die KI es bestätigt; sie findet außerdem denselben Termin
+  unter anderem Namen zur selben Uhrzeit und beschreibt Unterschiede (gesendet
+  werden nur Titel, Zeiten, Ort). Ihr Urteil steht im Protokoll.
+- Neue Einstellungen unter Vorschläge: „Schon Vorhandenes erkennen“ (Probelauf,
+  Automatisch archivieren, Aus) und „KI als Zweitprüfung“. Auto-Übernahme
+  per Absender-Regel überträgt keine Funde mit Treffer; bei erneuter Auswertung
+  und veraltetem Kalenderstand wird nie automatisch archiviert.
+
 ## 0.34.0 – 2026-11-09
 
 - **Sicherungen neu gegliedert:** Oben die Kalender-Sicherung mit Statuszeile

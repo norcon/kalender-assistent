@@ -97,6 +97,23 @@ PARAMETERS: tuple[Parameter, ...] = (
         unit="%", minimum=0, maximum=100,
     ),
     Parameter(
+        "existing_check_mode", "Vorschläge", "Schon Vorhandenes erkennen",
+        "Prüft jeden neuen Fund gegen die iCloud-Kalender (Stand der Kalendersicherung) "
+        "und frühere Vorschläge. „Probelauf“: eindeutig Vorhandenes landet unter "
+        "„Ausgeblendet“ und wartet auf dich. „Automatisch“: es wandert mit Info ins "
+        "Archiv (Status „Schon vorhanden“). Gilt nur für neue Funde.",
+        kind="choice",
+        choices=(("trial", "Probelauf"), ("auto", "Automatisch archivieren"), ("off", "Aus")),
+    ),
+    Parameter(
+        "existing_check_ai", "Vorschläge", "KI als Zweitprüfung",
+        "Die KI prüft zusätzlich, ob ein Fund derselbe Termin ist wie ein vorhandener: "
+        "Automatisch archiviert wird nur, wenn sie es bestätigt; bei unklaren Treffern und "
+        "bei Terminen zur selben Uhrzeit mit anderem Titel beschreibt sie die Unterschiede. "
+        "Gesendet werden nur Titel, Zeiten und Ort der beiden Termine.",
+        kind="choice", choices=(("1", "An"), ("0", "Aus")),
+    ),
+    Parameter(
         "default_event_minutes", "Kalender", "Standarddauer ohne Endzeit",
         "Termine mit Uhrzeit, aber ohne erkanntes Ende, werden mit dieser Dauer "
         "nach iCloud übertragen.",
@@ -270,7 +287,7 @@ def apply_overrides(base: Settings, stored: dict[str, str]) -> Settings:
 # .env-Name je Parameter (Benachrichtigungs-Parameter gab es nie in .env)
 ENV_NAMES = {
     parameter.key: "APP_LANGUAGE" if parameter.key == "language" else parameter.key.upper()
-    for parameter in PARAMETERS if not parameter.key.startswith("notify_")
+    for parameter in PARAMETERS if not parameter.key.startswith(("notify_", "existing_"))
 }
 _TRUE = {"1", "true", "yes", "ja"}
 # Nur-.env-Schalter: entfernbar, solange sie den eingebauten Standard wiederholen
